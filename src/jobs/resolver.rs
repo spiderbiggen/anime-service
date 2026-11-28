@@ -207,16 +207,13 @@ impl ShowResolver {
     /// searched name wins. Without such a show, it is the first result of the first search that
     /// has any.
     async fn find_show(&self, title: &str) -> anyhow::Result<Option<u32>> {
-        let searches: Vec<_> = iter::once(TvSearchParams::new(title))
-            .chain(fallback_search(title))
-            .collect();
+        let fallback = fallback_search(title);
+        let has_fallback = fallback.is_some();
         let mut first_result = None;
-        for search in &searches {
-            let results = self.search_animation(search).await?;
+        for search in iter::once(TvSearchParams::new(title)).chain(fallback) {
+            let results = self.search_animation(&search).await?;
             // With one search and one result, there is nothing to choose between.
-            if searches.len() == 1
-                && let [only] = results.as_slice()
-            {
+            if !has_fallback && let [only] = results.as_slice() {
                 return Ok(Some(only.id));
             }
             if let Some(id) = self.find_namesake(&results, &search.query).await? {
