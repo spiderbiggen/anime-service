@@ -104,7 +104,7 @@ cargo run --bin mock-stream -- [port] [seconds between events] [seconds between 
 
 It listens on `127.0.0.1:8000` by default and serves `/v1/downloads/updates` (and `/health`). It sends an event right away and then every 10 seconds, cycling through an episode with every field (`decimal`, `version`, `extra`, a `show` and 480p, 720p and 1080p downloads), a plain episode with a `show` and all three sizes, an episode without a 1080p download, an episode with `decimal`, `version` and `extra` but only 1080p, a batch, a movie and an episode without a `show`. The events are built from the service's own models, so they have the real shape, and every third event is split across two chunks to exercise the client's SSE parser.
 
-Pushing a `v*.*.*` tag builds musl binaries (amd64, arm64) and publishes a Docker image to GHCR.
+Pushing a `v*.*.*` tag builds musl binaries (amd64, arm64) and publishes a Docker image to GHCR. For stable tags (not pre-releases like `v1.2.3-rc.1`) it then triggers a Portainer redeploy by POSTing to the webhook in the `PORTAINER_WEBHOOK_URL` repository secret. The new version applies its database migrations as soon as it starts, so take any backup before pushing the tag.
 
 ## Layout
 
