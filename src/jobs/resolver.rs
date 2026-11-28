@@ -190,23 +190,23 @@ impl ShowResolver {
 
     /// Searches TMDB for a title and records the best match, or that there is none.
     ///
-    /// A title with a season suffix that finds nothing is searched again without it. The result is
+    /// A title that finds nothing may get a second search, see [`fallback_search`]. The result is
     /// always recorded under the full title, which is what downloads are joined on.
     async fn match_title(&self, title: &str) -> anyhow::Result<()> {
-        let mut found = self.search_show(title).await?;
+        let mut found = self.search_show(&TvSearchParams::new(title)).await?;
         if found.is_none()
-            && let Some((base_title, _)) = split_season_suffix(title)
+            && let Some(search) = fallback_search(title)
         {
-            found = self.search_show(base_title).await?;
+            found = self.search_show(&search).await?;
         }
         debug!(title, ?found, "matched a title");
         shows::upsert_title_match(&self.pool, title, found).await?;
         Ok(())
     }
 
-    /// Returns the id of the show that best matches a search query.
-    async fn search_show(&self, query: &str) -> anyhow::Result<Option<u32>> {
-        let page = tmdb::search::tv(&self.tmdb, &TvSearchParams::new(query)).await?;
+    /// Returns the id of the show that best matches a search.
+    async fn search_show(&self, search: &TvSearchParams) -> anyhow::Result<Option<u32>> {
+        let page = tmdb::search::tv(&self.tmdb, search).await?;
         Ok(select_match(&page.results).map(|result| result.id))
     }
 
@@ -321,6 +321,32 @@ fn override_seasons_to_fetch(incomplete: &[IncompleteOverride]) -> BTreeSet<(u32
 /// the top animation result is usually the right show for a romanized release title.
 fn select_match(results: &[TvSearchResult]) -> Option<&TvSearchResult> {
     results.iter().find(|result| result.is_animation())
+}
+
+/// The second search to try for a title that finds nothing, if there is one: without a season
+/// suffix such as ` S2`, and without a year such as ` (2026)`.
+///
+/// The year then limits the results to shows that first aired in it. Release titles carry one to
+/// tell a show apart from an older one with the same name, which would otherwise come first.
+fn fallback_search(title: &str) -> Option<TvSearchParams> {
+    let without_season = split_season_suffix(title).map(|(base, _)| base);
+    if let Some((name, year)) = split_year_suffix(without_season.unwrap_or(title)) {
+        return Some(TvSearchParams {
+            first_air_date_year: Some(year),
+            ..TvSearchParams::new(name)
+        });
+    }
+    without_season.map(TvSearchParams::new)
+}
+
+/// Splits a trailing year such as ` (2026)` into the rest of the title and the year. Returns
+/// `None` when there is no such year.
+fn split_year_suffix(title: &str) -> Option<(&str, u16)> {
+    let (name, year) = title.strip_suffix(')')?.rsplit_once(" (")?;
+    if name.is_empty() || year.len() != 4 || !year.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((name, year.parse().ok()?))
 }
 
 #[cfg(test)]
@@ -482,6 +508,46 @@ mod tests {
         );
 
         assert_eq!(select_match(&results).map(|r| r.id), Some(2));
+    }
+
+    /// The query and year of the fallback search for a title.
+    fn fallback(title: &str) -> Option<(String, Option<u16>)> {
+        fallback_search(title).map(|search| (search.query, search.first_air_date_year))
+    }
+
+    #[test]
+    fn the_fallback_search_drops_a_season_suffix() {
+        assert_eq!(fallback("Sample S2"), Some(("Sample".to_owned(), None)));
+    }
+
+    #[test]
+    fn the_fallback_search_turns_a_year_into_a_filter() {
+        for title in ["Keroro Gunsou (2026)", "Keroro Gunsou (2026) S2"] {
+            assert_eq!(
+                fallback(title),
+                Some(("Keroro Gunsou".to_owned(), Some(2026))),
+                "{title:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_title_with_nothing_to_drop_has_no_fallback_search() {
+        for title in [
+            "Sample",
+            "Sample (TV)",
+            "Sample (26)",
+            "Sample (20266)",
+            "Sample (+202)",
+            "Sample (2026) Specials",
+            "Sample(2026)",
+            "Sample 2026",
+            "Sample 2026)",
+            "(2026)",
+            " (2026)",
+        ] {
+            assert_eq!(fallback(title), None, "{title:?}");
+        }
     }
 
     #[test]
