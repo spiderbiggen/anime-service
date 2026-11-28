@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT tm.tmdb_id                                              AS \"tmdb_id!\",\n                tm.season_number                                        AS \"season_number!\",\n                s.seasons                                               AS \"seasons?: sqlx::types::Json<Vec<crate::seasons::SeasonCount>>\",\n                COALESCE(s.fetched_at < now() - INTERVAL '1 day', TRUE) AS \"show_is_old!\",\n                (se.tmdb_id IS NOT NULL)                                AS \"season_is_cached!\"\nFROM title_match tm\n         LEFT JOIN show s ON s.tmdb_id = tm.tmdb_id\n         LEFT JOIN season se ON se.tmdb_id = tm.tmdb_id AND se.season_number = tm.season_number\nWHERE tm.tmdb_id IS NOT NULL\n  AND tm.season_number >= 0\n  AND (s.seasons IS NULL OR se.tmdb_id IS NULL)\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tmdb_id!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "title_match",
+            "name": "tmdb_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "season_number!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "title_match",
+            "name": "season_number"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "seasons?: sqlx::types::Json<Vec<crate::seasons::SeasonCount>>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "show",
+            "name": "seasons"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "show_is_old!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "season_is_cached!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "2558b36cc39fbbb6ead67db4484be017056feb150528a8dc4356ea7e6e7445f9"
+}

@@ -80,6 +80,12 @@ pub trait NewDownloadsHandler: Sized + Send + Sync {
         &self,
         groups: Vec<DownloadGroup>,
     ) -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// Runs after every poll, whether it found new releases, found none or failed. Does nothing
+    /// unless implemented.
+    fn after_poll(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 pub struct Poller<Handler: NewDownloadsHandler> {
@@ -152,6 +158,7 @@ impl<Handler: NewDownloadsHandler + 'static> Poller<Handler> {
         if let Ok(last_updated_at) = self.poll_nyaa(last_updated_at).await {
             *self.last_update.lock().unwrap() = last_updated_at;
         }
+        self.downloads_handler.after_poll().await;
     }
 
     #[instrument(skip(self))]
@@ -230,6 +237,10 @@ impl NewDownloadsHandler for PersistentPoller {
             let _ = self.sender.send(group);
         }
         Ok(())
+    }
+
+    async fn after_poll(&self) {
+        self.resolver.complete_overrides().await;
     }
 }
 

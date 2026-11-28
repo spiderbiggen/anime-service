@@ -111,6 +111,39 @@ pub(crate) async fn data_for_titles(
     })
 }
 
+/// A manual correction for which the show's seasons or the corrected season are not cached.
+#[derive(Debug)]
+pub(crate) struct IncompleteOverride {
+    pub tmdb_id: u32,
+    /// The season the correction points to.
+    pub season: u32,
+    /// `None` until the show's seasons have been fetched.
+    pub counts: Option<Vec<SeasonCount>>,
+    /// Whether the show is missing or was fetched more than a day ago.
+    pub show_is_old: bool,
+    pub season_is_cached: bool,
+}
+
+/// Returns the manual corrections, of any title, that still lack cached data.
+pub(crate) async fn incomplete_overrides<'e, E>(executor: E) -> Result<Vec<IncompleteOverride>>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let rows = query_file!("queries/seasons/incomplete_overrides.sql")
+        .fetch_all(executor)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| IncompleteOverride {
+            tmdb_id: row.tmdb_id.cast_unsigned(),
+            season: row.season_number.cast_unsigned(),
+            counts: row.seasons.map(|seasons| seasons.0),
+            show_is_old: row.show_is_old,
+            season_is_cached: row.season_is_cached,
+        })
+        .collect())
+}
+
 pub(crate) async fn upsert_season<'e, E>(
     executor: E,
     tmdb_id: u32,

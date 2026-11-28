@@ -14,10 +14,10 @@ use tmdb::search::{TvSearchParams, TvSearchResult};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
-use crate::datasource::repository::seasons::{self, SeasonData};
+use crate::datasource::repository::seasons::{self, IncompleteOverride, SeasonData};
 use crate::datasource::repository::shows;
 use crate::models::{DownloadGroup, ShowSummary};
-use crate::seasons::{CachedEpisode, CachedSeason, SeasonCount, Target, release_range};
+use crate::seasons::{CachedEpisode, CachedSeason, SeasonCount, release_range};
 use crate::state::DBPool;
 
 /// How long a notification may be delayed by looking shows up.
@@ -75,6 +75,42 @@ impl ShowResolver {
             }
             Err(error) => warn!(%error, "failed to load seasons for downloads"),
         }
+    }
+
+    /// Fetches the shows and seasons that manual corrections need and that are not cached (within
+    /// [`RESOLVE_BUDGET`]). This does not wait for a new release, which may never come for a show
+    /// that has finished. Never fails: problems are logged.
+    pub async fn complete_overrides(&self) {
+        match timeout(RESOLVE_BUDGET, self.try_complete_overrides()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(%error, "failed to complete manual corrections"),
+            Err(_) => warn!("completing manual corrections took longer than {RESOLVE_BUDGET:?}"),
+        }
+    }
+
+    async fn try_complete_overrides(&self) -> anyhow::Result<()> {
+        let mut incomplete = seasons::incomplete_overrides(&self.pool).await?;
+
+        let shows = override_shows_to_fetch(&incomplete);
+        if !shows.is_empty() {
+            stream::iter(shows)
+                .for_each_concurrent(CONCURRENCY, |id| async move {
+                    if let Err(error) = self.refresh_show(id).await {
+                        warn!(%error, id, "failed to refresh a show");
+                    }
+                })
+                .await;
+            incomplete = seasons::incomplete_overrides(&self.pool).await?;
+        }
+
+        stream::iter(override_seasons_to_fetch(&incomplete))
+            .for_each_concurrent(CONCURRENCY, |(id, number)| async move {
+                if let Err(error) = self.refresh_season(id, number).await {
+                    warn!(%error, id, number, "failed to fetch a season");
+                }
+            })
+            .await;
+        Ok(())
     }
 
     async fn resolve(&self, titles: &[String], groups: &[DownloadGroup]) {
@@ -190,9 +226,9 @@ impl ShowResolver {
     }
 }
 
-/// Returns whether a show's season list includes the season of a target.
-fn is_listed(counts: &[SeasonCount], target: Target) -> bool {
-    counts.iter().any(|count| count.number == target.season)
+/// Returns whether a show's season list includes a season.
+fn lists(counts: &[SeasonCount], season: u32) -> bool {
+    counts.iter().any(|count| count.number == season)
 }
 
 /// Returns the shows, not fetched in the last day, whose season list has no place for one of the
@@ -205,7 +241,7 @@ fn shows_with_unknown_seasons(data: &SeasonData, groups: &[DownloadGroup]) -> BT
             let mapping = data.titles.get(&group.title)?;
             let listed = data
                 .target(group)
-                .is_some_and(|(_, target)| is_listed(&mapping.counts, target));
+                .is_some_and(|(_, target)| lists(&mapping.counts, target.season));
             (mapping.show_is_old && !listed).then_some(mapping.tmdb_id)
         })
         .collect()
@@ -220,7 +256,7 @@ fn seasons_to_fetch(data: &SeasonData, groups: &[DownloadGroup]) -> BTreeSet<(u3
             let (id, target) = data.target(group)?;
             let counts = &data.titles.get(&group.title)?.counts;
             // Asking for a season the show does not list would only fail.
-            if !counts.is_empty() && !is_listed(counts, target) {
+            if !counts.is_empty() && !lists(counts, target.season) {
                 return None;
             }
             let is_good_enough = data
@@ -237,6 +273,35 @@ fn seasons_to_fetch(data: &SeasonData, groups: &[DownloadGroup]) -> BTreeSet<(u3
                 });
             (!is_good_enough).then_some((id, target.season))
         })
+        .collect()
+}
+
+/// Returns the shows to fetch for manual corrections: those without a cached season list, and
+/// those, not fetched in the last day, whose list lacks the corrected season.
+fn override_shows_to_fetch(incomplete: &[IncompleteOverride]) -> BTreeSet<u32> {
+    incomplete
+        .iter()
+        .filter(|entry| match &entry.counts {
+            None => true,
+            Some(counts) => entry.show_is_old && !lists(counts, entry.season),
+        })
+        .map(|entry| entry.tmdb_id)
+        .collect()
+}
+
+/// Returns the seasons, as show id and season number, to fetch for manual corrections: those
+/// that are listed and not cached. A cached season, however old, is left to new releases.
+fn override_seasons_to_fetch(incomplete: &[IncompleteOverride]) -> BTreeSet<(u32, u32)> {
+    incomplete
+        .iter()
+        .filter(|entry| {
+            !entry.season_is_cached
+                && entry
+                    .counts
+                    .as_ref()
+                    .is_some_and(|counts| counts.is_empty() || lists(counts, entry.season))
+        })
+        .map(|entry| (entry.tmdb_id, entry.season))
         .collect()
 }
 
@@ -348,6 +413,58 @@ mod tests {
             BTreeSet::from([7])
         );
         assert!(shows_with_unknown_seasons(&recent, &releases).is_empty());
+    }
+
+    /// A correction pointing to a season of show 7, whose only listed season, when its seasons
+    /// have been fetched, is season 1.
+    fn incomplete(season: u32, has_counts: bool, show_is_old: bool) -> IncompleteOverride {
+        IncompleteOverride {
+            tmdb_id: 7,
+            season,
+            counts: has_counts.then(|| {
+                vec![SeasonCount {
+                    number: 1,
+                    episode_count: 12,
+                }]
+            }),
+            show_is_old,
+            season_is_cached: false,
+        }
+    }
+
+    #[test]
+    fn a_correction_fetches_the_show_before_the_season() {
+        let corrections = [incomplete(1, false, true)];
+
+        assert_eq!(override_shows_to_fetch(&corrections), BTreeSet::from([7]));
+        assert!(override_seasons_to_fetch(&corrections).is_empty());
+    }
+
+    #[test]
+    fn a_corrected_season_is_fetched_only_when_it_is_not_cached() {
+        let missing = [incomplete(1, true, true)];
+        let cached = [IncompleteOverride {
+            season_is_cached: true,
+            ..incomplete(1, true, true)
+        }];
+
+        assert!(override_shows_to_fetch(&missing).is_empty());
+        assert_eq!(
+            override_seasons_to_fetch(&missing),
+            BTreeSet::from([(7, 1)])
+        );
+        assert!(override_seasons_to_fetch(&cached).is_empty());
+    }
+
+    #[test]
+    fn an_unlisted_corrected_season_only_refreshes_an_old_show() {
+        let old = [incomplete(9, true, true)];
+        let recent = [incomplete(9, true, false)];
+
+        assert_eq!(override_shows_to_fetch(&old), BTreeSet::from([7]));
+        assert!(override_shows_to_fetch(&recent).is_empty());
+        assert!(override_seasons_to_fetch(&old).is_empty());
+        assert!(override_seasons_to_fetch(&recent).is_empty());
     }
 
     fn results(json: &str) -> Vec<TvSearchResult> {

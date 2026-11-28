@@ -40,7 +40,7 @@ Release numbering does not always follow TMDB's, so downloads can carry a `tmdb`
 
 Other season markers, such as `2nd Season` or `Part 2`, are not recognized. The date check rejects many wrong guesses for single episodes, but far fewer for batches. A wrong number that is still within the date limits is not detected.
 
-Seasons are cached in the `season` table and fetched when a release needs one. The match is worked out each time a download is read, so older downloads get it once their season is cached, and corrections apply to them too. Notifications that were already sent do not change.
+Seasons are cached in the `season` table and fetched when a release or a correction needs one. The match is worked out each time a download is read, so older downloads get it once their season is cached, and corrections apply to them too. Notifications that were already sent do not change.
 
 To correct a title, set the TMDB season and what to add to the release's episode number (which may be negative). This skips the date checks, but the episodes must still exist in that season. For example, TMDB lists `Sousou no Frieren S2` as episodes 29 onwards of season 1:
 
@@ -49,7 +49,19 @@ UPDATE title_match SET season_number = 1, episode_offset = 28
 WHERE title = 'Sousou no Frieren S2';
 ```
 
-The row exists once a release with that title has been looked up. Set both columns back to `NULL` to remove the correction. A season that is not cached yet is fetched when the next release for the title arrives.
+This only works once the title has been matched to a show. If it reports `UPDATE 0`, or the row's `tmdb_id` is `NULL`, set the show as well. The `tmdb_id` is the number in the show's TMDB address (`themoviedb.org/tv/209867`), and the title must be exactly as releases have it:
+
+```sql
+INSERT INTO title_match (title, tmdb_id, source, season_number, episode_offset)
+VALUES ('Sousou no Frieren S2', 209867, 'manual', 1, 28)
+ON CONFLICT (title) DO UPDATE
+    SET tmdb_id        = EXCLUDED.tmdb_id,
+        source         = 'manual',
+        season_number  = EXCLUDED.season_number,
+        episode_offset = EXCLUDED.episode_offset;
+```
+
+If the show or the season is not cached yet, the service fetches it after its next poll, usually within 5 minutes, even when there are no new releases. A season that is already cached is used right away, and is only fetched again when a new release needs it. Set both season columns back to `NULL` to remove the correction.
 
 ## Running
 
