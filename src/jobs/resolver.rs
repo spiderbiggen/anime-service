@@ -5,6 +5,7 @@
 //! is logged and the download is simply sent without a show.
 
 use std::collections::BTreeSet;
+use std::iter;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -27,6 +28,8 @@ use crate::state::DBPool;
 const RESOLVE_BUDGET: Duration = Duration::from_secs(15);
 /// How many TMDB lookups run at once.
 const CONCURRENCY: usize = 4;
+/// How many of a search's results are checked for the searched name.
+const NAMESAKE_CANDIDATES: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct ShowResolver {
@@ -188,26 +191,69 @@ impl ShowResolver {
         Ok(())
     }
 
-    /// Searches TMDB for a title and records the best match, or that there is none.
-    ///
-    /// A title that finds nothing may get a second search, see [`fallback_search`]. The result is
+    /// Searches TMDB for a title and records the best match, or that there is none. The result is
     /// always recorded under the full title, which is what downloads are joined on.
     async fn match_title(&self, title: &str) -> anyhow::Result<()> {
-        let mut found = self.search_show(&TvSearchParams::new(title)).await?;
-        if found.is_none()
-            && let Some(search) = fallback_search(title)
-        {
-            found = self.search_show(&search).await?;
-        }
+        let found = self.find_show(title).await?;
         debug!(title, ?found, "matched a title");
         shows::upsert_title_match(&self.pool, title, found).await?;
         Ok(())
     }
 
-    /// Returns the id of the show that best matches a search.
-    async fn search_show(&self, search: &TvSearchParams) -> anyhow::Result<Option<u32>> {
-        let page = tmdb::search::tv(&self.tmdb, search).await?;
-        Ok(select_match(&page.results).map(|result| result.id))
+    /// Returns the id of the show a title belongs to, if the searches find any animation.
+    ///
+    /// The title is searched first, then its [`fallback_search`] if it has one. TMDB's first
+    /// result is not always the right one, so the first show found that goes by exactly the
+    /// searched name wins. Without such a show, it is the first result of the first search that
+    /// has any.
+    async fn find_show(&self, title: &str) -> anyhow::Result<Option<u32>> {
+        let fallback = fallback_search(title);
+        let has_fallback = fallback.is_some();
+        let mut first_result = None;
+        for search in iter::once(TvSearchParams::new(title)).chain(fallback) {
+            let results = self.search_animation(&search).await?;
+            // With one search and one result, there is nothing to choose between.
+            if !has_fallback && let [only] = results.as_slice() {
+                return Ok(Some(only.id));
+            }
+            if let Some(id) = self.find_namesake(&results, &search.query).await? {
+                return Ok(Some(id));
+            }
+            first_result = first_result.or_else(|| results.first().map(|result| result.id));
+        }
+        Ok(first_result)
+    }
+
+    /// Returns the animation results of a search, in TMDB's order.
+    async fn search_animation(
+        &self,
+        search: &TvSearchParams,
+    ) -> anyhow::Result<Vec<TvSearchResult>> {
+        let mut results = tmdb::search::tv(&self.tmdb, search).await?.results;
+        results.retain(TvSearchResult::is_animation);
+        Ok(results)
+    }
+
+    /// Returns the first of the leading results that goes by `name`, as its name or one of its
+    /// alternative titles.
+    ///
+    /// A failed request is an error, so that nothing is recorded: a recorded match is not looked
+    /// up again, even if it was only picked because the right show could not be checked.
+    async fn find_namesake(
+        &self,
+        results: &[TvSearchResult],
+        name: &str,
+    ) -> anyhow::Result<Option<u32>> {
+        for result in results.iter().take(NAMESAKE_CANDIDATES) {
+            if goes_by(name, [&result.name, &result.original_name]) {
+                return Ok(Some(result.id));
+            }
+            let alternatives = tmdb::tv::alternative_titles(&self.tmdb, result.id).await?;
+            if goes_by(name, alternatives.iter().map(|title| &title.title)) {
+                return Ok(Some(result.id));
+            }
+        }
+        Ok(None)
     }
 
     /// Fetches the details of a show and stores its summary.
@@ -317,14 +363,23 @@ fn override_seasons_to_fetch(incomplete: &[IncompleteOverride]) -> BTreeSet<(u32
         .collect()
 }
 
-/// Picks the first result that is tagged as animation. TMDB search matches alternative titles, so
-/// the top animation result is usually the right show for a romanized release title.
-fn select_match(results: &[TvSearchResult]) -> Option<&TvSearchResult> {
-    results.iter().find(|result| result.is_animation())
+/// Returns whether one of the titles is `name`, ignoring case, spacing and punctuation.
+fn goes_by<'a>(name: &str, titles: impl IntoIterator<Item = &'a String>) -> bool {
+    fn letters_and_digits(text: &str) -> String {
+        text.chars()
+            .filter(|character| character.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+    let wanted = letters_and_digits(name);
+    !wanted.is_empty()
+        && titles
+            .into_iter()
+            .any(|title| letters_and_digits(title) == wanted)
 }
 
-/// The second search to try for a title that finds nothing, if there is one: without a season
-/// suffix such as ` S2`, and without a year such as ` (2026)`.
+/// The second search to try for a title, if there is one: without a season suffix such as ` S2`,
+/// and without a year such as ` (2026)`.
 ///
 /// The year then limits the results to shows that first aired in it. Release titles carry one to
 /// tell a show apart from an older one with the same name, which would otherwise come first.
@@ -351,7 +406,16 @@ fn split_year_suffix(title: &str) -> Option<(&str, u16)> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::{Path, Query};
+    use axum::http::StatusCode;
+    use axum::{Json, Router, routing};
     use jiff::Timestamp;
+    use serde_json::json;
+    use sqlx::postgres::PgPoolOptions;
+    use tokio::net::TcpListener;
 
     use super::*;
     use crate::datasource::repository::seasons::{StoredSeason, TitleMapping};
@@ -493,21 +557,217 @@ mod tests {
         assert!(override_seasons_to_fetch(&recent).is_empty());
     }
 
-    fn results(json: &str) -> Vec<TvSearchResult> {
-        serde_json::from_str(json).expect("valid results")
+    /// What a fake TMDB knows: the results of each search, as `(id, name, is animation)`, and the
+    /// alternative titles of shows. Asking for the titles of any other show fails.
+    #[derive(Default)]
+    struct FakeTmdb {
+        searches: HashMap<&'static str, Vec<(u32, &'static str, bool)>>,
+        alternative_titles: HashMap<u32, Vec<&'static str>>,
+    }
+
+    /// The show picked for a title, and the requests it took to pick it.
+    async fn find_show(fake: FakeTmdb, title: &str) -> (anyhow::Result<Option<u32>>, Vec<String>) {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let fake = Arc::new(fake);
+        let search = {
+            let (fake, requests) = (fake.clone(), requests.clone());
+            move |Query(query): Query<HashMap<String, String>>| async move {
+                let text = query["query"].as_str();
+                requests.lock().expect("not poisoned").push(text.to_owned());
+                let results: Vec<_> = fake
+                    .searches
+                    .get(text)
+                    .into_iter()
+                    .flatten()
+                    .map(|&(id, name, is_animation)| {
+                        let genre_ids = if is_animation { [16] } else { [18] };
+                        json!({ "id": id, "name": name, "genre_ids": genre_ids })
+                    })
+                    .collect();
+                Json(json!({
+                    "page": 1,
+                    "total_pages": 1,
+                    "total_results": results.len(),
+                    "results": results,
+                }))
+            }
+        };
+        let alternative_titles = {
+            let requests = requests.clone();
+            move |Path(id): Path<u32>| async move {
+                let mut requests = requests.lock().expect("not poisoned");
+                requests.push(format!("titles of {id}"));
+                let titles = fake
+                    .alternative_titles
+                    .get(&id)
+                    .ok_or(StatusCode::NOT_FOUND)?;
+                let titles: Vec<_> = titles
+                    .iter()
+                    .map(|title| json!({ "title": title }))
+                    .collect();
+                Ok::<_, StatusCode>(Json(json!({ "results": titles })))
+            }
+        };
+        let router = Router::new()
+            .route("/search/tv", routing::get(search))
+            .route(
+                "/tv/{id}/alternative_titles",
+                routing::get(alternative_titles),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+        let address = listener.local_addr().expect("has an address");
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let base_url = format!("http://{address}/").parse().expect("valid URL");
+        let tmdb = TmdbClient::new(reqwest::Client::new(), "token")
+            .expect("valid client")
+            .with_base_url(base_url);
+        // Picking a show does not touch the database, so this never connects.
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .expect("valid URL");
+        let found = ShowResolver::new(tmdb, pool).find_show(title).await;
+        let requests = requests.lock().expect("not poisoned").clone();
+        (found, requests)
+    }
+
+    #[tokio::test]
+    async fn a_namesake_in_the_fallback_search_beats_an_unrelated_result() {
+        let fake = FakeTmdb {
+            searches: HashMap::from([
+                ("Goblin Slayer S2", vec![(1, "Mushoku Tensei", true)]),
+                (
+                    "Goblin Slayer",
+                    vec![(2, "Goblin Slayer", true), (1, "Mushoku Tensei", true)],
+                ),
+            ]),
+            alternative_titles: HashMap::from([(1, vec!["Mushoku Tensei S3"])]),
+        };
+
+        let (found, requests) = find_show(fake, "Goblin Slayer S2").await;
+
+        assert_eq!(found.expect("found"), Some(2));
+        assert_eq!(
+            requests,
+            ["Goblin Slayer S2", "titles of 1", "Goblin Slayer"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_later_result_with_the_name_as_alternative_title_wins() {
+        let fake = FakeTmdb {
+            searches: HashMap::from([(
+                "S-Rank Musume",
+                vec![
+                    (1, "Beheneko", true),
+                    (2, "My Daughter Left the Nest", true),
+                ],
+            )]),
+            alternative_titles: HashMap::from([
+                (1, vec!["S-Rank Monster no Behemoth, Elf Musume no Pet"]),
+                (2, vec!["S-Rank Musume"]),
+            ]),
+        };
+
+        let (found, _) = find_show(fake, "S-Rank Musume").await;
+
+        assert_eq!(found.expect("found"), Some(2));
+    }
+
+    #[tokio::test]
+    async fn the_first_namesake_wins_without_checking_further() {
+        let fake = FakeTmdb {
+            searches: HashMap::from([(
+                "Bucchigiri",
+                vec![(1, "BUCCHIGIRI?!", true), (2, "Bucchigiri", true)],
+            )]),
+            ..FakeTmdb::default()
+        };
+
+        let (found, requests) = find_show(fake, "Bucchigiri").await;
+
+        assert_eq!(found.expect("found"), Some(1));
+        assert_eq!(requests, ["Bucchigiri"]);
+    }
+
+    #[tokio::test]
+    async fn without_a_namesake_the_first_result_of_the_title_wins() {
+        let fake = FakeTmdb {
+            searches: HashMap::from([
+                ("Show S2", vec![(1, "First", true)]),
+                ("Show", vec![(2, "Second", true)]),
+            ]),
+            alternative_titles: HashMap::from([(1, vec![]), (2, vec![])]),
+        };
+
+        let (found, _) = find_show(fake, "Show S2").await;
+
+        assert_eq!(found.expect("found"), Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_title_without_results_takes_the_first_of_the_second_search() {
+        let fake = FakeTmdb {
+            searches: HashMap::from([("Show", vec![(2, "Another name", true)])]),
+            alternative_titles: HashMap::from([(2, vec![])]),
+        };
+
+        let (found, _) = find_show(fake, "Show S2").await;
+
+        assert_eq!(found.expect("found"), Some(2));
+    }
+
+    #[tokio::test]
+    async fn a_single_result_needs_no_checking_and_live_action_is_ignored() {
+        let fake = FakeTmdb {
+            searches: HashMap::from([("Show", vec![(1, "Show", false), (2, "Anime", true)])]),
+            ..FakeTmdb::default()
+        };
+
+        let (found, requests) = find_show(fake, "Show").await;
+
+        assert_eq!(found.expect("found"), Some(2));
+        assert_eq!(requests, ["Show"]);
+    }
+
+    #[tokio::test]
+    async fn no_animation_result_means_no_match() {
+        let fake = FakeTmdb {
+            searches: HashMap::from([("Show", vec![(1, "Show", false)])]),
+            ..FakeTmdb::default()
+        };
+
+        let (found, _) = find_show(fake, "Show").await;
+
+        assert_eq!(found.expect("found"), None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_is_an_error_instead_of_a_guess() {
+        let fake = FakeTmdb {
+            searches: HashMap::from([("Show", vec![(1, "First", true), (2, "Show", true)])]),
+            ..FakeTmdb::default()
+        };
+
+        let (found, _) = find_show(fake, "Show").await;
+
+        assert!(found.is_err());
     }
 
     #[test]
-    fn picks_the_first_animation_result() {
-        let results = results(
-            r#"[
-                { "id": 1, "name": "Live action", "genre_ids": [18] },
-                { "id": 2, "name": "Anime", "genre_ids": [16, 18] },
-                { "id": 3, "name": "Other anime", "genre_ids": [16] }
-            ]"#,
-        );
+    fn names_are_compared_without_case_spacing_or_punctuation() {
+        let goes = |name: &str, title: &str| goes_by(name, [&title.to_owned()]);
 
-        assert_eq!(select_match(&results).map(|r| r.id), Some(2));
+        assert!(goes(
+            "Cardfight!! Vanguard - Divinez",
+            "CARDFIGHT!! VANGUARD Divinez"
+        ));
+        assert!(goes("S-Rank Musume", "s rank musume"));
+        assert!(goes("B\u{14c}KENSHA", "B\u{14d}kensha"));
+        assert!(!goes("B\u{14d}kensha", "Boukensha"));
+        assert!(!goes("Goblin Slayer S2", "Goblin Slayer"));
+        assert!(!goes("!?", "\u{2606}"), "nothing left to compare");
     }
 
     /// The query and year of the fallback search for a title.
@@ -548,13 +808,5 @@ mod tests {
         ] {
             assert_eq!(fallback(title), None, "{title:?}");
         }
-    }
-
-    #[test]
-    fn no_animation_result_means_no_match() {
-        let results = results(r#"[{ "id": 1, "name": "Drama", "genre_ids": [18] }]"#);
-
-        assert!(select_match(&results).is_none());
-        assert!(select_match(&[]).is_none());
     }
 }
