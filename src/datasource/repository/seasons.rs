@@ -2,8 +2,9 @@ use std::collections::HashMap;
 
 use ahash::RandomState;
 use anyhow::Result;
+use futures::TryStreamExt;
 use sqlx::types::Json;
-use sqlx::{Executor, Pool, Postgres, query_file};
+use sqlx::{Executor, Pool, Postgres, query_file, query_file_as};
 
 use crate::models::{DownloadGroup, TmdbMatch};
 use crate::seasons::{self, CachedSeason, Numbering, SeasonCount, SeasonOverride, Target};
@@ -30,11 +31,66 @@ impl TitleMapping {
     }
 }
 
+/// A row of `mappings_for_titles.sql`.
+struct MappingRow {
+    title: String,
+    tmdb_id: i32,
+    season_number: Option<i32>,
+    episode_offset: Option<i32>,
+    seasons: Option<Json<Vec<SeasonCount>>>,
+    show_is_old: bool,
+}
+
+impl MappingRow {
+    /// The manual correction, if both of its columns are set and the season is not negative.
+    fn season_override(&self) -> Option<SeasonOverride> {
+        Some(SeasonOverride {
+            season: u32::try_from(self.season_number?).ok()?,
+            episode_offset: self.episode_offset?,
+        })
+    }
+
+    /// The mapping, keyed by its title.
+    fn into_entry(self) -> (String, TitleMapping) {
+        let season_override = self.season_override();
+        let mapping = TitleMapping {
+            tmdb_id: self.tmdb_id.cast_unsigned(),
+            season_override,
+            counts: self.seasons.map_or_default(|seasons| seasons.0),
+            show_is_old: self.show_is_old,
+        };
+        (self.title, mapping)
+    }
+}
+
 /// A cached season and whether it was fetched more than a day ago.
 #[derive(Debug)]
 pub(crate) struct StoredSeason {
     pub season: CachedSeason,
     pub is_old: bool,
+}
+
+/// A row of `seasons_for_titles.sql`.
+struct SeasonRow {
+    tmdb_id: i32,
+    season_number: i32,
+    data: Json<CachedSeason>,
+    is_old: bool,
+}
+
+impl SeasonRow {
+    /// The season, keyed by show id and season number.
+    fn into_entry(self) -> ((u32, u32), StoredSeason) {
+        let key = (
+            self.tmdb_id.cast_unsigned(),
+            self.season_number.cast_unsigned(),
+        );
+        let stored = StoredSeason {
+            season: self.data.0,
+            is_old: self.is_old,
+        };
+        (key, stored)
+    }
 }
 
 /// Everything cached that is needed to match the releases of some titles.
@@ -66,47 +122,23 @@ pub(crate) async fn data_for_titles(
     pool: &Pool<Postgres>,
     titles: &[String],
 ) -> Result<SeasonData> {
-    let mappings = query_file!("queries/seasons/mappings_for_titles.sql", titles)
-        .fetch_all(pool)
-        .await?;
-    let seasons = query_file!("queries/seasons/seasons_for_titles.sql", titles)
-        .fetch_all(pool)
+    let mappings = query_file_as!(
+        MappingRow,
+        "queries/seasons/mappings_for_titles.sql",
+        titles
+    )
+    .fetch(pool)
+    .map_ok(MappingRow::into_entry)
+    .try_collect()
+    .await?;
+    let seasons = query_file_as!(SeasonRow, "queries/seasons/seasons_for_titles.sql", titles)
+        .fetch(pool)
+        .map_ok(SeasonRow::into_entry)
+        .try_collect()
         .await?;
     Ok(SeasonData {
-        titles: mappings
-            .into_iter()
-            .map(|row| {
-                let season_override = row.season_number.zip(row.episode_offset).and_then(
-                    |(season, episode_offset)| {
-                        Some(SeasonOverride {
-                            season: u32::try_from(season).ok()?,
-                            episode_offset,
-                        })
-                    },
-                );
-                let mapping = TitleMapping {
-                    tmdb_id: row.tmdb_id.cast_unsigned(),
-                    season_override,
-                    counts: row.seasons.map_or_default(|seasons| seasons.0),
-                    show_is_old: row.show_is_old,
-                };
-                (row.title, mapping)
-            })
-            .collect(),
-        seasons: seasons
-            .into_iter()
-            .map(|row| {
-                let key = (
-                    row.tmdb_id.cast_unsigned(),
-                    row.season_number.cast_unsigned(),
-                );
-                let stored = StoredSeason {
-                    season: row.data.0,
-                    is_old: row.is_old,
-                };
-                (key, stored)
-            })
-            .collect(),
+        titles: mappings,
+        seasons,
     })
 }
 
@@ -123,24 +155,41 @@ pub(crate) struct IncompleteOverride {
     pub season_is_cached: bool,
 }
 
-/// Returns the manual corrections, of any title, that still lack cached data.
-pub(crate) async fn incomplete_overrides<'e, E>(executor: E) -> Result<Vec<IncompleteOverride>>
-where
-    E: Executor<'e, Database = Postgres>,
-{
-    let rows = query_file!("queries/seasons/incomplete_overrides.sql")
-        .fetch_all(executor)
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| IncompleteOverride {
+/// A row of `incomplete_overrides.sql`.
+struct IncompleteOverrideRow {
+    tmdb_id: i32,
+    season_number: i32,
+    seasons: Option<Json<Vec<SeasonCount>>>,
+    show_is_old: bool,
+    season_is_cached: bool,
+}
+
+impl From<IncompleteOverrideRow> for IncompleteOverride {
+    fn from(row: IncompleteOverrideRow) -> Self {
+        Self {
             tmdb_id: row.tmdb_id.cast_unsigned(),
             season: row.season_number.cast_unsigned(),
             counts: row.seasons.map(|seasons| seasons.0),
             show_is_old: row.show_is_old,
             season_is_cached: row.season_is_cached,
-        })
-        .collect())
+        }
+    }
+}
+
+/// Returns the manual corrections, of any title, that still lack cached data.
+pub(crate) async fn incomplete_overrides<'e, E>(executor: E) -> Result<Vec<IncompleteOverride>>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let overrides = query_file_as!(
+        IncompleteOverrideRow,
+        "queries/seasons/incomplete_overrides.sql"
+    )
+    .fetch(executor)
+    .map_ok(IncompleteOverride::from)
+    .try_collect()
+    .await?;
+    Ok(overrides)
 }
 
 pub(crate) async fn upsert_season<'e, E>(
