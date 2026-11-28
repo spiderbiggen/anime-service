@@ -232,7 +232,7 @@ impl TmdbSeason {
         Self {
             number,
             poster_url: poster(poster_path),
-            overview: Some(overview.to_owned()).filter(|overview| !overview.is_empty()),
+            overview: (!overview.is_empty()).then(|| overview.to_owned()),
         }
     }
 }
