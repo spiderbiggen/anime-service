@@ -21,9 +21,15 @@ Live updates are Server-Sent Events: each new release arrives as an event named 
 
 ## Show matching
 
-When a new release arrives, the service looks its title up on TMDB (the top result tagged Animation; if there is none and the title ends in a season suffix such as `S2` or a year such as `(2026)`, it searches again without them, and with a year it only accepts shows that first aired in that year) and attaches the show to the download as a `show` object with `tmdb_id`, `tvdb_id`, `name`, `original_name` (the name in the original language), `romaji_name` (the romanized Japanese name, which release titles usually match; only when TMDB has one), `overview`, `poster_url` and `backdrop_url`. It appears in the downloads endpoints and in the SSE events. Matching is best-effort and takes at most about 15 seconds, so a release is never held back: if TMDB is slow or has no match, the download is sent without a `show`. Titles are only looked up when a new release for them arrives, so older downloads get a `show` later.
+When a new release arrives, the service looks its title up on TMDB (see below) and attaches the show to the download as a `show` object with `tmdb_id`, `tvdb_id`, `name`, `original_name` (the name in the original language), `romaji_name` (the romanized Japanese name, which release titles usually match; only when TMDB has one), `overview`, `poster_url` and `backdrop_url`. It appears in the downloads endpoints and in the SSE events. Matching is best-effort and takes at most about 15 seconds, so a release is never held back: if TMDB is slow or has no match, the download is sent without a `show`. Titles are only looked up when a new release for them arrives, so older downloads get a `show` later.
 
-Matches live in the `title_match` table and show data in the `show` table. A title with no match is retried after a week, and show data older than 30 days is refreshed the next time a release for it arrives. To fix a wrong match, add a manual row, which the resolver never overwrites:
+Only results tagged Animation count. TMDB's first result is not always the right one, so a show is picked like this:
+
+1. The title is searched. The first of the top three shows that goes by exactly that title wins, as its name or one of its alternative titles, ignoring case, spacing and punctuation.
+2. Otherwise, if the title ends in a season suffix such as `S2` or a year such as `(2026)`, it is searched again without them, and the same check is made for the shorter name. With a year, this search only finds shows that first aired in it.
+3. Otherwise the first result of the title wins, or if it had none, the first result of the second search.
+
+Matches live in the `title_match` table and show data in the `show` table. A title with no match is retried after a week, and show data older than 30 days is refreshed the next time a release for it arrives. A title that has a match is not searched again. To fix a wrong match, add a manual row, which the resolver never overwrites:
 
 ```sql
 INSERT INTO title_match (title, tmdb_id, source) VALUES ('Some Title', 12345, 'manual')
