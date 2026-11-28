@@ -9,7 +9,6 @@ use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use tmdb::tv::{SeasonDetails, SeasonSummary};
 
-use crate::jobs::resolver::split_season_suffix;
 use crate::models::{DownloadVariant, EpisodeRange, SeasonRef, TmdbEpisodes, TmdbMatch};
 
 /// How many days before its TMDB air date an episode may be released. Some shows are
@@ -94,12 +93,27 @@ pub(crate) struct SeasonOverride {
     pub episode_offset: i32,
 }
 
+impl SeasonOverride {
+    /// Moves a release's episode range to where the correction says it is. Returns `None` if that
+    /// would take an episode number out of range, such as below zero.
+    fn apply(self, first: u32, last: u32) -> Option<Target> {
+        Some(Target {
+            season: self.season,
+            first: first.checked_add_signed(self.episode_offset)?,
+            last: last.checked_add_signed(self.episode_offset)?,
+            overridden: true,
+        })
+    }
+}
+
 /// Where a release would be on TMDB, before it has been checked against that season.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Target {
     pub season: u32,
     pub first: u32,
     pub last: u32,
+    /// Whether a manual correction picked this target.
+    pub overridden: bool,
 }
 
 /// The first and last episode number of a release, if it is of a kind that can be matched:
@@ -114,35 +128,53 @@ pub(crate) fn release_range(variant: &DownloadVariant) -> Option<(u32, u32)> {
     }
 }
 
-/// Picks the season and TMDB episode numbers of a release.
-///
-/// An override wins. Otherwise a title with a suffix such as `S2` means exactly that season. Any
-/// other title is numbered from season 1, continuing into later regular seasons.
-pub(crate) fn locate(
-    title: &str,
-    variant: &DownloadVariant,
-    season_override: Option<SeasonOverride>,
-    counts: &[SeasonCount],
-) -> Option<Target> {
-    let (first, last) = release_range(variant)?;
-    if let Some(SeasonOverride {
-        season,
-        episode_offset,
-    }) = season_override
-    {
-        return Some(Target {
-            season,
-            first: first.checked_add_signed(episode_offset)?,
-            last: last.checked_add_signed(episode_offset)?,
-        });
+/// Splits a trailing season marker such as ` S2`, which release titles carry but TMDB show names
+/// usually don't, into the rest of the title and the season number. Returns `None` when there is
+/// no such marker.
+pub(crate) fn split_season_suffix(title: &str) -> Option<(&str, u32)> {
+    let (base, suffix) = title.rsplit_once(' ')?;
+    let digits = suffix.strip_prefix('S')?;
+    if base.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
     }
-    match split_season_suffix(title) {
-        Some((_, season)) => Some(Target {
-            season,
-            first,
-            last,
-        }),
-        None => locate_continuous(first, last, counts),
+    Some((base, digits.parse().ok()?))
+}
+
+/// How the episode numbers of a title's releases relate to TMDB's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Numbering<'a> {
+    /// A manual correction says where the episodes are.
+    Corrected(SeasonOverride),
+    /// The numbers are those of this one season.
+    Season(u32),
+    /// The numbers start in season 1 and run on into later regular seasons, which have these
+    /// lengths.
+    Continuous(&'a [SeasonCount]),
+}
+
+impl<'a> Numbering<'a> {
+    /// The numbering a title implies: a suffix such as `S2` means that season, and any other
+    /// title is numbered continuously.
+    pub(crate) fn from_title(title: &str, counts: &'a [SeasonCount]) -> Self {
+        match split_season_suffix(title) {
+            Some((_, season)) => Self::Season(season),
+            None => Self::Continuous(counts),
+        }
+    }
+
+    /// Picks the season and TMDB episode numbers of a release.
+    pub(crate) fn locate(self, variant: &DownloadVariant) -> Option<Target> {
+        let (first, last) = release_range(variant)?;
+        match self {
+            Self::Corrected(correction) => correction.apply(first, last),
+            Self::Season(season) => Some(Target {
+                season,
+                first,
+                last,
+                overridden: false,
+            }),
+            Self::Continuous(counts) => locate_continuous(first, last, counts),
+        }
     }
 }
 
@@ -156,6 +188,7 @@ fn locate_continuous(mut first: u32, mut last: u32, counts: &[SeasonCount]) -> O
                 season,
                 first,
                 last,
+                overridden: false,
             });
         }
         first -= count.episode_count;
@@ -174,7 +207,6 @@ pub(crate) fn verify(
     target: Target,
     variant: &DownloadVariant,
     released_at: Timestamp,
-    overridden: bool,
     season: &CachedSeason,
 ) -> Option<TmdbMatch> {
     if season.number != target.season {
@@ -184,7 +216,7 @@ pub(crate) fn verify(
     let last = season.episode(target.last)?;
 
     let is_batch = matches!(variant, DownloadVariant::Batch(_));
-    if !overridden {
+    if !target.overridden {
         let released_on = TimeZone::UTC.to_datetime(released_at).date();
         let days_late = last.air_date?.until(released_on).ok()?.get_days();
         if days_late < -MAX_DAYS_EARLY || (!is_batch && days_late > MAX_DAYS_LATE) {
@@ -262,21 +294,13 @@ mod tests {
 
     /// Runs both steps, the way callers do.
     fn find(
-        title: &str,
+        numbering: Numbering,
         variant: &DownloadVariant,
         released_on: Date,
-        season_override: Option<SeasonOverride>,
-        counts: &[SeasonCount],
         season: &CachedSeason,
     ) -> Option<TmdbMatch> {
-        let target = locate(title, variant, season_override, counts)?;
-        verify(
-            target,
-            variant,
-            noon(released_on),
-            season_override.is_some(),
-            season,
-        )
+        let target = numbering.locate(variant)?;
+        verify(target, variant, noon(released_on), season)
     }
 
     fn single(season: u32, number: u32) -> TmdbMatch {
@@ -291,11 +315,9 @@ mod tests {
         let season = weekly(2, 1..=12, date(2026, 10, 8));
 
         let found = find(
-            "Tensei Shitara Ken Deshita S2",
+            Numbering::from_title("Tensei Shitara Ken Deshita S2", &[]),
             &episode(9),
             date(2026, 11, 25),
-            None,
-            &counts(&[(1, 12), (2, 12)]),
             &season,
         );
 
@@ -308,11 +330,9 @@ mod tests {
         let season = weekly(1, 50..=60, date(2026, 10, 9));
 
         let found = find(
-            "Kusuriya no Hitorigoto",
+            Numbering::from_title("Kusuriya no Hitorigoto", &counts(&[(0, 58), (1, 60)])),
             &episode(57),
             date(2026, 11, 27),
-            None,
-            &counts(&[(0, 58), (1, 60)]),
             &season,
         );
 
@@ -321,65 +341,59 @@ mod tests {
 
     #[test]
     fn a_season_tmdb_merged_needs_an_override() {
-        let title = "Sousou no Frieren S2";
         let counts = counts(&[(0, 26), (1, 38)]);
         // Episode 38 airs on 2026-03-27.
         let season = weekly(1, 29..=38, date(2026, 1, 23));
         let released_on = date(2026, 3, 27);
-
-        let without = find(title, &episode(10), released_on, None, &counts, &season);
-        let corrected = SeasonOverride {
+        let matches = |numbering| find(numbering, &episode(10), released_on, &season);
+        let correction = SeasonOverride {
             season: 1,
             episode_offset: 28,
         };
-        let with = find(
-            title,
-            &episode(10),
-            released_on,
-            Some(corrected),
-            &counts,
-            &season,
-        );
 
-        assert_eq!(without, None);
-        assert_eq!(with, Some(single(1, 38)));
+        assert_eq!(
+            matches(Numbering::from_title("Sousou no Frieren S2", &counts)),
+            None
+        );
+        assert_eq!(
+            matches(Numbering::Corrected(correction)),
+            Some(single(1, 38))
+        );
     }
 
     #[test]
     fn an_override_skips_the_date_check_but_the_episode_must_exist() {
         let season = weekly(2, 1..=12, date(2026, 1, 1));
         let released_on = date(2027, 6, 1);
-        let keep = SeasonOverride {
+        let keep = Numbering::Corrected(SeasonOverride {
             season: 2,
             episode_offset: 0,
-        };
+        });
 
         assert_eq!(
-            find("Show", &episode(3), released_on, Some(keep), &[], &season),
+            find(keep, &episode(3), released_on, &season),
             Some(single(2, 3))
         );
-        assert_eq!(
-            find("Show", &episode(13), released_on, Some(keep), &[], &season),
-            None
-        );
+        assert_eq!(find(keep, &episode(13), released_on, &season), None);
     }
 
     #[test]
     fn a_negative_offset_cannot_go_below_zero() {
-        let correction = SeasonOverride {
+        let correction = Numbering::Corrected(SeasonOverride {
             season: 3,
             episode_offset: -48,
-        };
+        });
 
         assert_eq!(
-            locate("Show", &episode(49), Some(correction), &[]),
+            correction.locate(&episode(49)),
             Some(Target {
                 season: 3,
                 first: 1,
-                last: 1
+                last: 1,
+                overridden: true
             })
         );
-        assert_eq!(locate("Show", &episode(47), Some(correction), &[]), None);
+        assert_eq!(correction.locate(&episode(47)), None);
     }
 
     #[test]
@@ -389,11 +403,9 @@ mod tests {
         let counts = counts(&[(0, 16), (1, 24), (2, 24), (3, 24), (4, 24)]);
 
         let found = find(
-            "Tensei Shitara Slime Datta Ken",
+            Numbering::Continuous(&counts),
             &batch,
             date(2026, 11, 6),
-            None,
-            &counts,
             &season,
         );
 
@@ -410,18 +422,18 @@ mod tests {
     fn a_batch_may_be_partial_but_not_span_two_seasons() {
         let counts = counts(&[(1, 24), (2, 24)]);
 
+        let numbering = Numbering::Continuous(&counts);
+
         assert_eq!(
-            locate("Show", &DownloadVariant::Batch(30..=36), None, &counts),
+            numbering.locate(&DownloadVariant::Batch(30..=36)),
             Some(Target {
                 season: 2,
                 first: 6,
-                last: 12
+                last: 12,
+                overridden: false
             })
         );
-        assert_eq!(
-            locate("Show", &DownloadVariant::Batch(20..=30), None, &counts),
-            None
-        );
+        assert_eq!(numbering.locate(&DownloadVariant::Batch(20..=30)), None);
     }
 
     #[test]
@@ -430,8 +442,8 @@ mod tests {
         let season = weekly(1, 1..=12, date(2026, 1, 1));
         let batch = DownloadVariant::Batch(1..=12);
         let counts = counts(&[(1, 12)]);
-        let matches =
-            |released_on| find("Show", &batch, released_on, None, &counts, &season).is_some();
+        let numbering = Numbering::Continuous(&counts);
+        let matches = |released_on| find(numbering, &batch, released_on, &season).is_some();
 
         assert!(matches(date(2026, 3, 9)));
         assert!(!matches(date(2026, 3, 8)));
@@ -443,8 +455,8 @@ mod tests {
         let air_date = date(2026, 6, 15);
         let season = weekly(1, 1..=1, air_date);
         let counts = counts(&[(1, 1)]);
-        let matches =
-            |released_on| find("Show", &episode(1), released_on, None, &counts, &season).is_some();
+        let numbering = Numbering::Continuous(&counts);
+        let matches = |released_on| find(numbering, &episode(1), released_on, &season).is_some();
 
         assert!(matches(date(2026, 6, 5)), "10 days early");
         assert!(!matches(date(2026, 6, 4)), "11 days early");
@@ -458,11 +470,9 @@ mod tests {
         season.episodes[0].air_date = None;
 
         let found = find(
-            "Show",
+            Numbering::Season(1),
             &episode(1),
             date(2026, 6, 15),
-            None,
-            &counts(&[(1, 1)]),
             &season,
         );
 
@@ -471,14 +481,17 @@ mod tests {
 
     #[test]
     fn a_season_suffix_never_rolls_into_the_next_season() {
-        let target = locate("Show S2", &episode(13), None, &counts(&[(2, 12), (3, 12)]));
+        let counts = counts(&[(2, 12), (3, 12)]);
+
+        let target = Numbering::from_title("Show S2", &counts).locate(&episode(13));
 
         assert_eq!(
             target,
             Some(Target {
                 season: 2,
                 first: 13,
-                last: 13
+                last: 13,
+                overridden: false
             })
         );
     }
@@ -486,27 +499,25 @@ mod tests {
     #[test]
     fn numbers_beyond_the_known_seasons_have_no_target() {
         assert_eq!(
-            locate("Show", &episode(13), None, &counts(&[(1, 12)])),
+            Numbering::Continuous(&counts(&[(1, 12)])).locate(&episode(13)),
             None
         );
-        assert_eq!(locate("Show", &episode(1), None, &[]), None);
+        assert_eq!(Numbering::Continuous(&[]).locate(&episode(1)), None);
     }
 
     #[test]
     fn specials_are_not_counted() {
-        let target = locate(
-            "Show",
-            &episode(13),
-            None,
-            &counts(&[(0, 5), (1, 12), (2, 12)]),
-        );
+        let counts = counts(&[(0, 5), (1, 12), (2, 12)]);
+
+        let target = Numbering::Continuous(&counts).locate(&episode(13));
 
         assert_eq!(
             target,
             Some(Target {
                 season: 2,
                 first: 1,
-                last: 1
+                last: 1,
+                overridden: false
             })
         );
     }
@@ -525,8 +536,33 @@ mod tests {
         };
 
         for variant in [decimal, DownloadVariant::Movie] {
-            assert_eq!(locate("Show S1", &variant, None, &[]), None);
-            assert_eq!(locate("Show", &variant, Some(correction), &[]), None);
+            assert_eq!(Numbering::Season(1).locate(&variant), None);
+            assert_eq!(Numbering::Corrected(correction).locate(&variant), None);
+        }
+    }
+
+    #[test]
+    fn strips_a_trailing_season_suffix() {
+        assert_eq!(
+            split_season_suffix("Tensei Shitara Ken Deshita S2"),
+            Some(("Tensei Shitara Ken Deshita", 2))
+        );
+        assert_eq!(split_season_suffix("Sample S12"), Some(("Sample", 12)));
+    }
+
+    #[test]
+    fn titles_without_a_season_suffix_are_not_stripped() {
+        for title in [
+            "Sample",
+            "Sample S",
+            "Sample 2",
+            "Sample S2 Part",
+            "Sample SS2",
+            "Sample S2x",
+            "S2",
+            " S2",
+        ] {
+            assert_eq!(split_season_suffix(title), None, "{title:?}");
         }
     }
 

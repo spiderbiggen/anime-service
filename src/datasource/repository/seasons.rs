@@ -6,7 +6,7 @@ use sqlx::types::Json;
 use sqlx::{Executor, Pool, Postgres, query_file};
 
 use crate::models::{DownloadGroup, TmdbMatch};
-use crate::seasons::{self, CachedSeason, SeasonCount, SeasonOverride, Target};
+use crate::seasons::{self, CachedSeason, Numbering, SeasonCount, SeasonOverride, Target};
 
 /// What is known about the show of a release title.
 #[derive(Debug)]
@@ -17,6 +17,17 @@ pub(crate) struct TitleMapping {
     pub counts: Vec<SeasonCount>,
     /// Whether the show was fetched more than a day ago.
     pub show_is_old: bool,
+}
+
+impl TitleMapping {
+    /// How the releases of the title are numbered. A manual correction wins over what the title
+    /// implies.
+    fn numbering(&self, title: &str) -> Numbering<'_> {
+        self.season_override.map_or_else(
+            || Numbering::from_title(title, &self.counts),
+            Numbering::Corrected,
+        )
+    }
 }
 
 /// A cached season and whether it was fetched more than a day ago.
@@ -38,12 +49,7 @@ impl SeasonData {
     /// Returns where a release would be on TMDB, along with the id of its show.
     pub(crate) fn target(&self, group: &DownloadGroup) -> Option<(u32, Target)> {
         let mapping = self.titles.get(&group.title)?;
-        let target = seasons::locate(
-            &group.title,
-            &group.variant,
-            mapping.season_override,
-            &mapping.counts,
-        )?;
+        let target = mapping.numbering(&group.title).locate(&group.variant)?;
         Some((mapping.tmdb_id, target))
     }
 
@@ -51,14 +57,7 @@ impl SeasonData {
     pub(crate) fn find(&self, group: &DownloadGroup) -> Option<TmdbMatch> {
         let (tmdb_id, target) = self.target(group)?;
         let stored = self.seasons.get(&(tmdb_id, target.season))?;
-        let overridden = self.titles.get(&group.title)?.season_override.is_some();
-        seasons::verify(
-            target,
-            &group.variant,
-            group.created_at,
-            overridden,
-            &stored.season,
-        )
+        seasons::verify(target, &group.variant, group.created_at, &stored.season)
     }
 }
 
@@ -161,4 +160,30 @@ where
     .execute(executor)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_correction_wins_over_the_title() {
+        let correction = SeasonOverride {
+            season: 1,
+            episode_offset: 28,
+        };
+        let mut mapping = TitleMapping {
+            tmdb_id: 7,
+            season_override: None,
+            counts: Vec::new(),
+            show_is_old: false,
+        };
+
+        assert_eq!(mapping.numbering("Show S2"), Numbering::Season(2));
+        mapping.season_override = Some(correction);
+        assert_eq!(
+            mapping.numbering("Show S2"),
+            Numbering::Corrected(correction)
+        );
+    }
 }

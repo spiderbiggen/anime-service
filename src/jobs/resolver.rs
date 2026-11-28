@@ -17,10 +17,13 @@ use tracing::{debug, warn};
 use crate::datasource::repository::seasons::{self, IncompleteOverride, SeasonData};
 use crate::datasource::repository::shows;
 use crate::models::{DownloadGroup, ShowSummary};
-use crate::seasons::{CachedEpisode, CachedSeason, SeasonCount, release_range};
+use crate::seasons::{
+    CachedEpisode, CachedSeason, SeasonCount, release_range, split_season_suffix,
+};
 use crate::state::DBPool;
 
-/// How long a notification may be delayed by looking shows up.
+/// How long looking shows and seasons up may take. A notification waits that long at most, and so
+/// does completing manual corrections after a poll.
 const RESOLVE_BUDGET: Duration = Duration::from_secs(15);
 /// How many TMDB lookups run at once.
 const CONCURRENCY: usize = 4;
@@ -93,36 +96,29 @@ impl ShowResolver {
 
         let shows = override_shows_to_fetch(&incomplete);
         if !shows.is_empty() {
-            stream::iter(shows)
-                .for_each_concurrent(CONCURRENCY, |id| async move {
-                    if let Err(error) = self.refresh_show(id).await {
-                        warn!(%error, id, "failed to refresh a show");
-                    }
-                })
-                .await;
+            self.refresh_shows(shows).await;
             incomplete = seasons::incomplete_overrides(&self.pool).await?;
         }
 
-        stream::iter(override_seasons_to_fetch(&incomplete))
-            .for_each_concurrent(CONCURRENCY, |(id, number)| async move {
-                if let Err(error) = self.refresh_season(id, number).await {
-                    warn!(%error, id, number, "failed to fetch a season");
-                }
-            })
+        self.refresh_seasons(override_seasons_to_fetch(&incomplete))
             .await;
         Ok(())
     }
 
     async fn resolve(&self, titles: &[String], groups: &[DownloadGroup]) {
-        if let Err(error) = self.try_resolve_shows(titles).await {
-            warn!(%error, "failed to resolve shows");
-        }
-        if let Err(error) = self.try_resolve_seasons(titles, groups).await {
+        let refreshed = self
+            .try_resolve_shows(titles)
+            .await
+            .inspect_err(|error| warn!(%error, "failed to resolve shows"))
+            .unwrap_or_default();
+        if let Err(error) = self.try_resolve_seasons(titles, groups, &refreshed).await {
             warn!(%error, "failed to resolve seasons");
         }
     }
 
-    async fn try_resolve_shows(&self, titles: &[String]) -> anyhow::Result<()> {
+    /// Matches new titles and refreshes missing or stale shows. Returns the shows it tried to
+    /// refresh, whether or not that worked.
+    async fn try_resolve_shows(&self, titles: &[String]) -> anyhow::Result<BTreeSet<u32>> {
         let unresolved = shows::unresolved_titles(&self.pool, titles).await?;
         stream::iter(unresolved)
             .for_each_concurrent(CONCURRENCY, |title| async move {
@@ -132,46 +128,57 @@ impl ShowResolver {
             })
             .await;
 
-        let stale = shows::show_ids_to_refresh(&self.pool, titles).await?;
-        stream::iter(stale)
+        let stale: BTreeSet<u32> = shows::show_ids_to_refresh(&self.pool, titles)
+            .await?
+            .into_iter()
+            .collect();
+        self.refresh_shows(stale.iter().copied()).await;
+        Ok(stale)
+    }
+
+    /// Fetches the seasons that the releases need and that are not cached well enough. The shows
+    /// in `refreshed` are not fetched again.
+    async fn try_resolve_seasons(
+        &self,
+        titles: &[String],
+        groups: &[DownloadGroup],
+        refreshed: &BTreeSet<u32>,
+    ) -> anyhow::Result<()> {
+        let mut data = seasons::data_for_titles(&self.pool, titles).await?;
+
+        // A release that does not fit the known seasons may belong to one TMDB added since.
+        let mut outdated = shows_with_unknown_seasons(&data, groups);
+        outdated.retain(|id| !refreshed.contains(id));
+        if !outdated.is_empty() {
+            self.refresh_shows(outdated).await;
+            data = seasons::data_for_titles(&self.pool, titles).await?;
+        }
+
+        self.refresh_seasons(seasons_to_fetch(&data, groups)).await;
+        Ok(())
+    }
+
+    /// Refreshes shows, [`CONCURRENCY`] at a time. Failures are logged.
+    async fn refresh_shows(&self, ids: impl IntoIterator<Item = u32>) {
+        stream::iter(ids)
             .for_each_concurrent(CONCURRENCY, |id| async move {
                 if let Err(error) = self.refresh_show(id).await {
                     warn!(%error, id, "failed to refresh a show");
                 }
             })
             .await;
-        Ok(())
     }
 
-    /// Fetches the seasons that the releases need and that are not cached well enough.
-    async fn try_resolve_seasons(
-        &self,
-        titles: &[String],
-        groups: &[DownloadGroup],
-    ) -> anyhow::Result<()> {
-        let mut data = seasons::data_for_titles(&self.pool, titles).await?;
-
-        // A release that does not fit the known seasons may belong to one TMDB added since.
-        let outdated = shows_with_unknown_seasons(&data, groups);
-        if !outdated.is_empty() {
-            stream::iter(outdated)
-                .for_each_concurrent(CONCURRENCY, |id| async move {
-                    if let Err(error) = self.refresh_show(id).await {
-                        warn!(%error, id, "failed to refresh a show");
-                    }
-                })
-                .await;
-            data = seasons::data_for_titles(&self.pool, titles).await?;
-        }
-
-        stream::iter(seasons_to_fetch(&data, groups))
+    /// Fetches seasons, given as show id and season number, [`CONCURRENCY`] at a time. Failures
+    /// are logged.
+    async fn refresh_seasons(&self, seasons: BTreeSet<(u32, u32)>) {
+        stream::iter(seasons)
             .for_each_concurrent(CONCURRENCY, |(id, number)| async move {
                 if let Err(error) = self.refresh_season(id, number).await {
                     warn!(%error, id, number, "failed to fetch a season");
                 }
             })
             .await;
-        Ok(())
     }
 
     /// Fetches a season of a show and caches it.
@@ -231,6 +238,12 @@ fn lists(counts: &[SeasonCount], season: u32) -> bool {
     counts.iter().any(|count| count.number == season)
 }
 
+/// Returns whether a season may be requested: asking for one the show does not list would only
+/// fail. An empty list rules nothing out.
+fn may_request(counts: &[SeasonCount], season: u32) -> bool {
+    counts.is_empty() || lists(counts, season)
+}
+
 /// Returns the shows, not fetched in the last day, whose season list has no place for one of the
 /// releases.
 fn shows_with_unknown_seasons(data: &SeasonData, groups: &[DownloadGroup]) -> BTreeSet<u32> {
@@ -255,8 +268,7 @@ fn seasons_to_fetch(data: &SeasonData, groups: &[DownloadGroup]) -> BTreeSet<(u3
         .filter_map(|group| {
             let (id, target) = data.target(group)?;
             let counts = &data.titles.get(&group.title)?.counts;
-            // Asking for a season the show does not list would only fail.
-            if !counts.is_empty() && !lists(counts, target.season) {
+            if !may_request(counts, target.season) {
                 return None;
             }
             let is_good_enough = data
@@ -299,7 +311,7 @@ fn override_seasons_to_fetch(incomplete: &[IncompleteOverride]) -> BTreeSet<(u32
                 && entry
                     .counts
                     .as_ref()
-                    .is_some_and(|counts| counts.is_empty() || lists(counts, entry.season))
+                    .is_some_and(|counts| may_request(counts, entry.season))
         })
         .map(|entry| (entry.tmdb_id, entry.season))
         .collect()
@@ -309,18 +321,6 @@ fn override_seasons_to_fetch(incomplete: &[IncompleteOverride]) -> BTreeSet<(u32
 /// the top animation result is usually the right show for a romanized release title.
 fn select_match(results: &[TvSearchResult]) -> Option<&TvSearchResult> {
     results.iter().find(|result| result.is_animation())
-}
-
-/// Splits a trailing season marker such as ` S2`, which release titles carry but TMDB show names
-/// usually don't, into the rest of the title and the season number. Returns `None` when there is
-/// no such marker.
-pub(crate) fn split_season_suffix(title: &str) -> Option<(&str, u32)> {
-    let (base, suffix) = title.rsplit_once(' ')?;
-    let digits = suffix.strip_prefix('S')?;
-    if base.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    Some((base, digits.parse().ok()?))
 }
 
 #[cfg(test)]
@@ -482,31 +482,6 @@ mod tests {
         );
 
         assert_eq!(select_match(&results).map(|r| r.id), Some(2));
-    }
-
-    #[test]
-    fn strips_a_trailing_season_suffix() {
-        assert_eq!(
-            split_season_suffix("Tensei Shitara Ken Deshita S2"),
-            Some(("Tensei Shitara Ken Deshita", 2))
-        );
-        assert_eq!(split_season_suffix("Sample S12"), Some(("Sample", 12)));
-    }
-
-    #[test]
-    fn titles_without_a_season_suffix_are_not_stripped() {
-        for title in [
-            "Sample",
-            "Sample S",
-            "Sample 2",
-            "Sample S2 Part",
-            "Sample SS2",
-            "Sample S2x",
-            "S2",
-            " S2",
-        ] {
-            assert_eq!(split_season_suffix(title), None, "{title:?}");
-        }
     }
 
     #[test]
