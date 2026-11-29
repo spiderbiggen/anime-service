@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use axum::response::NoContent;
 use axum::{Router as AxumRouter, Router, routing::get};
 use tokio::net::TcpListener;
@@ -26,14 +26,14 @@ pub mod state;
 
 static SOCKET: &SocketAddr = &SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8000);
 
-fn setup_rustls() {
+fn setup_rustls() -> Result<()> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
-        .expect("Failed to install crypto provider");
+        .map_err(|_| anyhow!("a rustls crypto provider is already installed"))
 }
 
 pub async fn serve_axum(app_state: AppState) -> Result<()> {
-    setup_rustls();
+    setup_rustls()?;
     let router = create_axum_router(app_state);
     let listener = TcpListener::bind(SOCKET).await?;
     info!("Listening on {SOCKET}");
